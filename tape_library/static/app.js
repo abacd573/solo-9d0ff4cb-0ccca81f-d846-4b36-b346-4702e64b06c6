@@ -70,6 +70,34 @@
     });
   }
 
+  // ---- 首页：换标（旧号停用 + 新号接管，一次追加同时生效）
+  const relabelForm = document.getElementById("relabel-form");
+  if (relabelForm) {
+    relabelForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const simulate = event.submitter && event.submitter.dataset.simulate === "1";
+      const payload = formJSON(relabelForm);
+      payload.simulate_failure = simulate;
+      const prompt = simulate
+        ? "演示换标写盘失败：校验通过后、落盘前模拟失败。原目录应保持不变。继续？"
+        : "确认换标？旧号 " + payload.old_barcode + " 将停用，新号 " + payload.new_barcode +
+          " 沿用当前库位接管；该操作只追加一行记录，不可撤销。";
+      if (!confirm(prompt)) return;
+      const button = event.submitter || relabelForm.querySelector("button");
+      withBusy(button, async () => {
+        try {
+          const data = await api("/api/tapes/relabel", { method: "POST", body: JSON.stringify(payload) });
+          notify("换标完成：旧号已停用，新号 " + data.entry.new_barcode + " 接管库位 " + data.entry.shelf + "。");
+          setTimeout(() => { location.href = data.redirect; }, 500);
+        } catch (error) {
+          notify(error.message, true);
+          // 失败后刷新，便于核对原目录与库位均未变化
+          setTimeout(() => location.reload(), 1200);
+        }
+      });
+    });
+  }
+
   // ---- 首页：封存写入段
   const sealForm = document.getElementById("seal-form");
   if (sealForm) {
@@ -151,7 +179,11 @@
           const box = document.getElementById("check-result");
           box.hidden = false;
           box.className = "result-box ok";
-          box.textContent = "已登记：" + data.record.barcode + " → " + data.record.result +
+          let detail = data.record.result;
+          if (data.record.result === "relabeled_since" && data.record.replaced_by) {
+            detail += "（已换标为 " + data.record.replaced_by + "）";
+          }
+          box.textContent = "已登记：" + data.record.barcode + " → " + detail +
             "（开始库位 " + (data.record.expected_shelf || "无") +
             "，当前 " + (data.record.current_shelf || data.record.current_status || "无") + "）";
           notify("扫描已登记。");
@@ -183,7 +215,13 @@
           lines.push("条码 " + data.barcode);
           lines.push("开始盘点时：" + (data.snapshot_shelf ? "在架 " + data.snapshot_shelf : (data.retired_at_start ? "已退役" : "不在目录")));
           if (data.current) {
-            lines.push("当前：" + (data.current.status === "retired" ? "已退役" : "在架 " + data.current.shelf) + "（seq " + data.current.seq + "）");
+            if (data.current.status === "retired") {
+              lines.push("当前：已退役（seq " + data.current.seq + "）");
+            } else if (data.current.status === "relabeled") {
+              lines.push("当前：已换标停用，换为 " + data.current.replaced_by + "（seq " + data.current.seq + "）");
+            } else {
+              lines.push("当前：在架 " + data.current.shelf + "（seq " + data.current.seq + "）");
+            }
           } else {
             lines.push("当前：目录中无登记");
           }

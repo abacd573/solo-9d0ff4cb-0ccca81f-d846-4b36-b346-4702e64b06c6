@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from tape_library.core import MergeWriteError, TapeError, TapeLibrary
+from tape_library.core import MergeWriteError, RelabelWriteError, TapeError, TapeLibrary
 from tape_library.seed import seed_demo_data
 
 
@@ -360,3 +360,292 @@ def test_legacy_retire_before_location_in_history(seeded):
     tape = seeded.get_tape("TAPE-0013")
     assert [h["type"] for h in tape["history"]] == ["location", "retire"]
     assert tape["status"] == "retired"
+
+
+# ------------------------------------------------------------------ 换标
+def test_relabel_switches_barcode_and_keeps_shelf(seeded):
+    before = seeded.get_tape("TAPE-0002")
+    assert before["status"] == "placed"
+    shelf = before["shelf"]  # A-04-03
+    entry = seeded.relabel("TAPE-0002", "TAPE-9002", "值班员", "标签破损")
+
+    old = seeded.get_tape("TAPE-0002")
+    assert old["status"] == "relabeled"
+    assert old["shelf"] is None
+    assert old["replaced_by"] == "TAPE-9002"
+    assert old["seq"] == entry["seq"]
+    assert old["event"]["shelf"] == shelf  # 提交时的库位记在换标记录上
+
+    new = seeded.get_tape("TAPE-9002")
+    assert new["status"] == "placed"
+    assert new["shelf"] == shelf  # 新号沿用提交时库位
+    assert new["seq"] == entry["seq"]
+    # 新号历史包含把它接管进来的换标记录
+    assert any(e["type"] == "relabel" and e["barcode"] == "TAPE-0002" for e in new["history"])
+    assert new["replaced_from"] == ["TAPE-0002"]
+    # 目录只追加了一行（演示数据共 38 条）
+    assert len(all_entries(seeded)) == 38 + 1
+
+
+def test_relabel_rejects_unknown_retired_or_already_relabeled(seeded):
+    with pytest.raises(TapeError):
+        seeded.relabel("NO-SUCH-TAPE", "TAPE-9001")
+    with pytest.raises(TapeError):  # 退役是终态，不能换标
+        seeded.relabel("TAPE-0013", "TAPE-9001")
+    seeded.relabel("TAPE-0002", "TAPE-9002")
+    with pytest.raises(TapeError):  # 旧号已停用，不能重复换标
+        seeded.relabel("TAPE-0002", "TAPE-9003")
+    with pytest.raises(TapeError):  # 新旧号相同
+        seeded.relabel("TAPE-0001", "TAPE-0001")
+
+
+def test_relabel_rejects_ever_registered_new_barcode(seeded):
+    # 新号在任何位置 / 退役 / 换标里出现过都不行
+    with pytest.raises(TapeError):
+        seeded.relabel("TAPE-0001", "TAPE-0002")
+    with pytest.raises(TapeError):
+        seeded.relabel("TAPE-0001", "TAPE-0013")  # 已退役的号也算登记过
+    seeded.relabel("TAPE-0002", "TAPE-9002")
+    with pytest.raises(TapeError):  # TAPE-9002 已作为新号登记
+        seeded.relabel("TAPE-0003", "TAPE-9002")
+
+
+def test_relabeled_old_barcode_rejects_place_and_retire(seeded):
+    seeded.relabel("TAPE-0002", "TAPE-9002")
+    with pytest.raises(TapeError):
+        seeded.place("TAPE-0002", "Z-01-01")
+    with pytest.raises(TapeError):
+        seeded.retire("TAPE-0002")
+    # 新号可以正常移架
+    seeded.place("TAPE-9002", "F-05-05")
+    assert seeded.get_tape("TAPE-9002")["shelf"] == "F-05-05"
+    # 旧号的换标去向不变，仍可查
+    assert seeded.get_tape("TAPE-0002")["replaced_by"] == "TAPE-9002"
+
+
+def test_relabel_chaining_keeps_original_destination_traceable(seeded):
+    # 旧号 -> 新号 -> 新号移架 -> 再换标；最早的旧号去向仍指向第一个新号
+    seeded.relabel("TAPE-0002", "TAPE-9002")
+    seeded.place("TAPE-9002", "F-05-05")
+    seeded.relabel("TAPE-9002", "TAPE-9902")
+    oldest = seeded.get_tape("TAPE-0002")
+    assert oldest["status"] == "relabeled"
+    assert oldest["replaced_by"] == "TAPE-9002"  # 当时换成的号码，不被后续换标改写
+    middle = seeded.get_tape("TAPE-9002")
+    assert middle["status"] == "relabeled"
+    assert middle["replaced_by"] == "TAPE-9902"
+    newest = seeded.get_tape("TAPE-9902")
+    assert newest["status"] == "placed"
+    assert newest["shelf"] == "F-05-05"  # 第二次换标沿用当时库位
+
+
+def test_relabel_append_only_single_entry(seeded):
+    before = all_entries(seeded)
+    active = [s for s in seg(seeded) if s["status"] == "active"][-1]
+    active_before = entries(seeded, active)
+    seeded.relabel("TAPE-0006", "TAPE-9006")
+    after = all_entries(seeded)
+    assert len(after) == len(before) + 1
+    for old in before:
+        assert old in after  # 旧记录一字未改
+    added = [e for e in after if e not in before]
+    assert len(added) == 1 and added[0]["type"] == "relabel"
+    assert added[0]["barcode"] == "TAPE-0006"
+    assert added[0]["new_barcode"] == "TAPE-9006"
+    assert entries(seeded, active)[-1] == added[0]
+    assert entries(seeded, active)[:-1] == active_before
+
+
+def test_relabel_open_inventory_keeps_old_barcode_and_shelf(seeded):
+    # 已经开始的盘点仍按当时的条码和库位查带
+    inv = seeded.start_inventory("值班员")
+    seeded.relabel("TAPE-0003", "TAPE-9003")
+    lookup = seeded.snapshot_lookup(inv["id"], "TAPE-0003")
+    assert lookup["snapshot_shelf"] == "C-02-03"  # 开始时的旧号、旧库位
+    assert lookup["retired_at_start"] is False
+    # 新号不在开始目录里
+    assert seeded.snapshot_lookup(inv["id"], "TAPE-9003")["snapshot_shelf"] is None
+    # 旧号在进行中的盘点里仍可登记扫描：盘点期间换标记为 relabeled_since，并记录去向
+    rec = seeded.check_inventory(inv["id"], "TAPE-0003", True, "值班员")
+    assert rec["result"] == "relabeled_since"
+    assert rec["expected_shelf"] == "C-02-03"
+    assert rec["replaced_by"] == "TAPE-9003"
+    # 新号不在开始目录，扫描到记为目录外
+    rec_new = seeded.check_inventory(inv["id"], "TAPE-9003", True, "值班员")
+    assert rec_new["result"] == "unexpected"
+    progress = seeded.inventory_progress(inv["id"])
+    expected_barcodes = {r["barcode"] for r in progress["expected"]}
+    assert "TAPE-0003" in expected_barcodes
+    assert "TAPE-9003" not in expected_barcodes
+    assert progress["stats"]["relabeled_since"] == 1
+
+
+def test_relabel_new_inventory_counts_only_new_barcode(seeded):
+    seeded.relabel("TAPE-0003", "TAPE-9003")
+    inv = seeded.start_inventory("值班员")  # 换标后新开的盘点
+    progress = seeded.inventory_progress(inv["id"])
+    expected_barcodes = {r["barcode"] for r in progress["expected"]}
+    assert "TAPE-9003" in expected_barcodes
+    assert "TAPE-0003" not in expected_barcodes  # 停用旧号不计为在架
+    row = next(r for r in progress["expected"] if r["barcode"] == "TAPE-9003")
+    assert row["shelf"] == "C-02-03"  # 接管时的库位
+
+
+def test_relabel_survives_restart(seeded):
+    seeded.relabel("TAPE-0002", "TAPE-9002", "值班员", "标签破损")
+    reopened = TapeLibrary(seeded.root)
+    old = reopened.get_tape("TAPE-0002")
+    assert old["status"] == "relabeled"
+    assert old["replaced_by"] == "TAPE-9002"
+    new = reopened.get_tape("TAPE-9002")
+    assert new["status"] == "placed"
+    assert new["shelf"] == "A-04-03"
+    # 重启后新号仍可继续登记，序号不重复
+    entry = reopened.place("TAPE-9002", "G-09-09")
+    assert entry["seq"] == reopened._state["last_seq"]
+
+
+def test_relabel_simulated_failure_changes_nothing(seeded):
+    s = seg(seeded)
+    snapshot = {x["id"]: entries(seeded, x) for x in s}
+    last_seq = seeded._state["last_seq"]
+    with pytest.raises(RelabelWriteError):
+        seeded.relabel("TAPE-0002", "TAPE-9002", simulate_failure=True)
+    # 段文件内容与清单完全不变
+    for seg_dict in seg(seeded):
+        assert entries(seeded, seg_dict) == snapshot[seg_dict["id"]]
+    assert seeded._state["last_seq"] == last_seq
+    assert seeded.get_tape("TAPE-0002")["status"] == "placed"
+    assert seeded.get_tape("TAPE-9002") is None
+    assert not list(seeded.segments_dir.glob("*.tmp"))
+
+
+def test_relabel_record_survives_merge_and_old_direction_still_queryable(seeded):
+    seeded.relabel("TAPE-0002", "TAPE-9002")
+    seeded.place("TAPE-9002", "F-05-05")  # 新号后来移架
+    s = seg(seeded)
+    # 归并包含换标记录的相邻段，逐步把全部段归并成一段
+    seeded.merge_adjacent(s[0]["id"], s[1]["id"])
+    s2 = seg(seeded)
+    seeded.merge_adjacent(s2[0]["id"], s2[1]["id"])
+    s3 = seg(seeded)
+    seeded.merge_adjacent(s3[0]["id"], s3[1]["id"])
+    # 全部归并成一段后，换标记录仍在
+    live = all_entries(seeded)
+    relabels = [e for e in live if e["type"] == "relabel"]
+    assert len(relabels) == 1
+    assert relabels[0]["barcode"] == "TAPE-0002"
+    assert relabels[0]["new_barcode"] == "TAPE-9002"
+    # 旧号去向仍可查；新号在架且保留移架后的库位
+    assert seeded.get_tape("TAPE-0002")["replaced_by"] == "TAPE-9002"
+    assert seeded.get_tape("TAPE-9002")["shelf"] == "F-05-05"
+
+
+def test_relabel_then_restart_with_merge_survives(seeded):
+    seeded.relabel("TAPE-0005", "TAPE-9005")
+    s = seg(seeded)
+    seeded.merge_adjacent(s[0]["id"], s[1]["id"])
+    reopened = TapeLibrary(seeded.root)  # 模拟重启
+    old = reopened.get_tape("TAPE-0005")
+    assert old["status"] == "relabeled"
+    assert old["replaced_by"] == "TAPE-9005"
+    assert reopened.get_tape("TAPE-9005")["status"] == "placed"
+
+
+def test_relabel_preserves_effective_view_under_merge(seeded):
+    seeded.relabel("TAPE-0002", "TAPE-9002")
+    before = {
+        b: (v["status"], v["shelf"])
+        for b, v in seeded._effective(seeded._live_entries_locked()).items()
+    }
+    s = seg(seeded)
+    seeded.merge_adjacent(s[0]["id"], s[1]["id"])
+    s2 = seg(seeded)
+    seeded.merge_adjacent(s2[0]["id"], s2[1]["id"])
+    s3 = seg(seeded)
+    seeded.merge_adjacent(s3[0]["id"], s3[1]["id"])
+    after = {
+        b: (v["status"], v["shelf"])
+        for b, v in seeded._effective(seeded._live_entries_locked()).items()
+    }
+    assert after == before
+
+
+def test_relabel_segment_write_oserror_rolls_back(seeded, monkeypatch):
+    """段文件写入真实抛 OSError：网页报错，原目录一字节不变。"""
+    import builtins
+    import tape_library.core as core_module
+
+    real_open = builtins.open
+    seg_dir = seeded.segments_dir
+
+    def failing_open(path, *args, **kwargs):
+        mode = args[0] if args else kwargs.get("mode", "")
+        fh = real_open(path, *args, **kwargs)
+        if str(path).startswith(str(seg_dir)) and "a" in mode:
+            def boom(*_a, **_k):
+                raise OSError("模拟磁盘满")
+            fh.write = boom
+        return fh
+
+    before = all_entries(seeded)
+    before_seq = seeded._state["last_seq"]
+    monkeypatch.setattr(core_module, "open", failing_open, raising=False)
+    with pytest.raises(RelabelWriteError):
+        seeded.relabel("TAPE-0002", "TAPE-9002")
+    monkeypatch.undo()
+    assert all_entries(seeded) == before
+    assert seeded._state["last_seq"] == before_seq
+    assert seeded.get_tape("TAPE-0002")["status"] == "placed"
+    assert seeded.get_tape("TAPE-9002") is None
+    assert not list(seg_dir.glob("*.tmp"))
+    # 故障排除后同一换标可成功
+    seeded.relabel("TAPE-0002", "TAPE-9002")
+    assert seeded.get_tape("TAPE-9002")["status"] == "placed"
+
+
+def test_relabel_state_commit_failure_recovers_as_complete_result(seeded, monkeypatch):
+    """段行已落盘但 state.json 提交失败：内存回滚，重启后恢复为完整换标结果（无中间态）。"""
+    def failing_save_state(_state=None):
+        raise OSError("模拟 state.json 写失败")
+
+    last_seq_before = seeded._state["last_seq"]
+    monkeypatch.setattr(seeded, "_save_state", failing_save_state)
+    with pytest.raises(RelabelWriteError):
+        seeded.relabel("TAPE-0004", "TAPE-9004")
+    monkeypatch.undo()
+    # 同进程内存已回滚
+    assert seeded._state["last_seq"] == last_seq_before
+    # 重启按段行重算 → 完整换标结果，而不是半条状态
+    reopened = TapeLibrary(seeded.root)
+    old = reopened.get_tape("TAPE-0004")
+    new = reopened.get_tape("TAPE-9004")
+    assert old["status"] == "relabeled" and old["replaced_by"] == "TAPE-9004"
+    assert new["status"] == "placed" and new["shelf"] == "A-04-01"
+    seqs = [e["seq"] for e in reopened._live_entries_locked()]
+    assert len(seqs) == len(set(seqs))  # 序号连续无重复
+
+
+def test_relabel_then_kill_process_leaves_no_half_state(seeded):
+    """换标完成后进程被 kill -9：重启后仍是完整换标结果。"""
+    import subprocess
+    import sys as _sys
+
+    seeded.relabel("TAPE-0007", "TAPE-9007")
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = (
+        "import sys; sys.path.insert(0, %r);"
+        "from tape_library.core import TapeLibrary;"
+        "TapeLibrary(%r);"
+        "import time; time.sleep(20)"
+    ) % (project_root, str(seeded.root))
+    proc = subprocess.Popen([_sys.executable, "-I", "-c", code],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    import time
+    time.sleep(0.8)
+    proc.kill()
+    proc.wait()
+    reopened = TapeLibrary(seeded.root)
+    assert reopened.get_tape("TAPE-0007")["status"] == "relabeled"
+    assert reopened.get_tape("TAPE-9007")["replaced_from"] == ["TAPE-0007"]
+    assert not list((seeded.root / "segments").glob("*.tmp"))

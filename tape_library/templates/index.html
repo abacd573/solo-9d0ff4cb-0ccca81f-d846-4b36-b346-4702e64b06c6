@@ -21,11 +21,24 @@
         {% if tape.status == 'retired' %}
           <p><span class="pill retired">已退役</span> 退役时间 {{ tape.ts }}</p>
           <p class="hint">退役是终态：即使更早的段里还有库位，也不会重新出现。</p>
+        {% elif tape.status == 'relabeled' %}
+          <p><span class="pill relabeled">已换标停用</span> 停用时间 {{ tape.ts }}</p>
+          <p class="hint">该条码因标签破损已停止接受登记，当时换成
+            <a href="{{ url_for('tape_page', barcode=tape.replaced_by) }}"><code>{{ tape.replaced_by }}</code></a>，
+            沿用库位 <strong class="shelf">{{ tape.event.shelf }}</strong>。旧号不再接受任何登记。</p>
         {% else %}
           <p><span class="pill placed">在架</span> 货架 <strong class="shelf">{{ tape.shelf }}</strong></p>
           <p class="hint">最后变动 {{ tape.ts }}（seq {{ tape.seq }}）</p>
+          {% if tape.replaced_from %}
+            <p class="notice relabel-notice">本号由旧号
+              {% for old in tape.replaced_from %}
+                <a href="{{ url_for('tape_page', barcode=old) }}"><code>{{ old }}</code></a>
+              {% endfor %}
+              换标接管，接管时库位与旧号提交时一致。</p>
+          {% endif %}
         {% endif %}
 
+        {% if tape.status == 'placed' %}
         <form class="inline-form" id="place-form">
           <input type="hidden" name="barcode" value="{{ tape.barcode }}">
           <label>登记库位
@@ -37,6 +50,22 @@
           <button type="submit">追加登记</button>
         </form>
 
+        <form class="inline-form" id="relabel-form">
+          <input type="hidden" name="old_barcode" value="{{ tape.barcode }}">
+          <label>新条码（从未登记）
+            <input name="new_barcode" placeholder="例如 TAPE-1001" maxlength="64" autocomplete="off" required>
+          </label>
+          <label>值班员
+            <input name="operator" value="值班员" maxlength="80">
+          </label>
+          <label>换标备注
+            <input name="note" placeholder="可选，如标签破损" maxlength="240">
+          </label>
+          <button type="submit" class="relabel-btn">提交换标</button>
+          <button type="submit" class="secondary relabel-btn" data-simulate="1">演示写盘失败</button>
+        </form>
+        <p class="hint">换标沿用当前库位 <strong>{{ tape.shelf }}</strong>：目录只追加一行换标记录，旧号随即停用、新号同时接管；写盘失败时原目录不变。</p>
+
         <form class="inline-form" id="retire-form">
           <input type="hidden" name="barcode" value="{{ tape.barcode }}">
           <label>退役备注
@@ -47,6 +76,7 @@
           </label>
           <button type="submit" class="danger">登记退役</button>
         </form>
+        {% endif %}
 
         <h3>变动历史（全部保留）</h3>
         <ul class="history">
@@ -55,6 +85,14 @@
               <span class="seq">#{{ e.seq }}</span>
               {% if e.type == 'location' %}<span class="pill placed">移架</span> {{ e.shelf }}
               {% elif e.type == 'retire' %}<span class="pill retired">退役</span>{{ e.note or '退役' }}
+              {% elif e.type == 'relabel' %}
+                <span class="pill relabeled">换标</span>
+                {% if e.barcode == tape.barcode %}
+                  停用本号，换为 <a href="{{ url_for('tape_page', barcode=e.new_barcode) }}"><code>{{ e.new_barcode }}</code></a> · 库位 {{ e.shelf }}
+                {% else %}
+                  旧号 <a href="{{ url_for('tape_page', barcode=e.barcode) }}"><code>{{ e.barcode }}</code></a> 换为本号 · 库位 {{ e.shelf }}
+                {% endif %}
+                {% if e.note %}<span class="hint">{{ e.note }}</span>{% endif %}
               {% else %}<span class="pill">{{ e.type }}</span>{% endif %}
               <span class="meta">{{ e.ts }} · {{ e.operator or '值班员' }}</span>
             </li>
@@ -71,6 +109,7 @@
       <div><label>记录</label><strong>{{ summary.record_count }}</strong></div>
       <div><label>在架条码</label><strong>{{ summary.placed_count }}</strong></div>
       <div><label>退役条码</label><strong>{{ summary.retired_count }}</strong></div>
+      <div><label>换标停用</label><strong>{{ summary.relabeled_count }}</strong></div>
       <div><label>进行中盘点</label><strong>{{ summary.open_inventory_count }}</strong></div>
       <div><label>最后序号</label><strong>{{ summary.last_seq }}</strong></div>
     </div>

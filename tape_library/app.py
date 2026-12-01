@@ -8,7 +8,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, url_for
 
-from .core import MergeWriteError, TapeError, TapeLibrary
+from .core import MergeWriteError, RelabelWriteError, TapeError, TapeLibrary
 from .seed import seed_demo_data
 
 DATA_DIR = Path(os.environ.get("TAPE_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
@@ -143,6 +143,31 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "entry": entry})
+
+    @app.post("/api/tapes/relabel")
+    def api_relabel():
+        library = get_library()
+        payload = _payload()
+        simulate = bool(payload.get("simulate_failure"))
+        try:
+            entry = library.relabel(
+                payload.get("old_barcode", ""),
+                payload.get("new_barcode", ""),
+                payload.get("operator", ""),
+                payload.get("note", ""),
+                simulate_failure=simulate,
+            )
+        except RelabelWriteError as exc:
+            return jsonify({"ok": False, "error": str(exc), "relabel_failed": True}), 409
+        except TapeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify(
+            {
+                "ok": True,
+                "entry": entry,
+                "redirect": url_for("tape_page", barcode=entry["new_barcode"]),
+            }
+        )
 
     # ------------------------------------------------------------------ 段 API
     @app.get("/api/segments")

@@ -144,3 +144,95 @@ def test_demo_reset(client):
     assert resp.status_code == 200
     assert c.get("/api/tapes/TAPE-0006").json["tape"]["shelf"] == "E-01-01"
     assert c.get("/api/summary").json["summary"]["segment_count"] == 4
+
+
+def test_api_relabel_flow(client):
+    c, _ = client
+    # 查带页包含换标入口
+    page = c.get("/tapes/TAPE-0002")
+    assert b'relabel-form' in page.data
+    assert "提交换标".encode() in page.data
+
+    resp = c.post("/api/tapes/relabel", json={
+        "old_barcode": "TAPE-0002", "new_barcode": "TAPE-9002",
+        "operator": "值班员", "note": "标签破损",
+    })
+    assert resp.status_code == 200, resp.json
+    entry = resp.json["entry"]
+    assert entry["type"] == "relabel"
+    assert entry["new_barcode"] == "TAPE-9002"
+    assert entry["shelf"] == "A-04-03"  # 沿用提交时库位
+    assert resp.json["redirect"].endswith("/tapes/TAPE-9002")
+
+    # 旧号停用，页面显示换标去向
+    old = c.get("/api/tapes/TAPE-0002").json["tape"]
+    assert old["status"] == "relabeled"
+    assert old["replaced_by"] == "TAPE-9002"
+    old_page = c.get("/tapes/TAPE-0002")
+    assert b'relabeled' in old_page.data
+    assert b'TAPE-9002' in old_page.data
+
+    # 新号在架接管，且不能再被当作"从未登记"使用
+    new = c.get("/api/tapes/TAPE-9002").json["tape"]
+    assert new["status"] == "placed"
+    assert new["shelf"] == "A-04-03"
+    again = c.post("/api/tapes/relabel", json={"old_barcode": "TAPE-0003", "new_barcode": "TAPE-9002"})
+    assert again.status_code == 400
+
+    # 旧号拒绝移架与退役
+    assert c.post("/api/tapes/place", json={"barcode": "TAPE-0002", "shelf": "Z-01-01"}).status_code == 400
+    assert c.post("/api/tapes/retire", json={"barcode": "TAPE-0002"}).status_code == 400
+
+
+def test_api_relabel_validation_errors(client):
+    c, _ = client
+    # 旧号不存在
+    r = c.post("/api/tapes/relabel", json={"old_barcode": "NOPE", "new_barcode": "TAPE-9001"})
+    assert r.status_code == 400
+    # 退役磁带不能换标
+    r = c.post("/api/tapes/relabel", json={"old_barcode": "TAPE-0013", "new_barcode": "TAPE-9001"})
+    assert r.status_code == 400
+    # 新号已登记
+    r = c.post("/api/tapes/relabel", json={"old_barcode": "TAPE-0001", "new_barcode": "TAPE-0002"})
+    assert r.status_code == 400
+    # 空条码
+    r = c.post("/api/tapes/relabel", json={"old_barcode": "", "new_barcode": ""})
+    assert r.status_code == 400
+
+
+def test_api_relabel_failure_returns_409_and_keeps_catalog(client):
+    c, _ = client
+    before = c.get("/api/segments").json["segments"]
+    summary_before = c.get("/api/summary").json["summary"]
+    r = c.post("/api/tapes/relabel", json={
+        "old_barcode": "TAPE-0002", "new_barcode": "TAPE-9002", "simulate_failure": True,
+    })
+    assert r.status_code == 409
+    assert r.json["relabel_failed"] is True
+    # 原目录照旧：段清单、记录数、旧号状态都不变
+    after = c.get("/api/segments").json["segments"]
+    assert [s["id"] for s in after] == [s["id"] for s in before]
+    summary_after = c.get("/api/summary").json["summary"]
+    assert summary_after["record_count"] == summary_before["record_count"]
+    assert c.get("/api/tapes/TAPE-0002").json["tape"]["status"] == "placed"
+    assert c.get("/api/tapes/TAPE-9002").status_code == 404
+
+
+def test_api_relabel_interacts_with_inventory(client):
+    c, _ = client
+    # 换标后新开的盘点只把新号计为在架
+    c.post("/api/tapes/relabel", json={"old_barcode": "TAPE-0003", "new_barcode": "TAPE-9003"})
+    inv_id = c.post("/api/inventories", json={"operator": "值班员"}).json["inventory"]["id"]
+    progress = c.get(f"/api/inventories/{inv_id}").json
+    barcodes = {row["barcode"] for row in progress["expected"]}
+    assert "TAPE-9003" in barcodes
+    assert "TAPE-0003" not in barcodes
+
+    # 已开始的盘点期间换标：旧号仍按快照库位查带，扫描记为 relabeled_since
+    inv2 = c.post("/api/inventories", json={"operator": "值班员"}).json["inventory"]["id"]
+    c.post("/api/tapes/relabel", json={"old_barcode": "TAPE-0005", "new_barcode": "TAPE-9005"})
+    lookup = c.get(f"/api/inventories/{inv2}/lookup/TAPE-0005").json
+    assert lookup["snapshot_shelf"] == "A-12-02"
+    check = c.post(f"/api/inventories/{inv2}/check", json={"barcode": "TAPE-0005", "found": True})
+    assert check.json["record"]["result"] == "relabeled_since"
+    assert check.json["record"]["replaced_by"] == "TAPE-9005"

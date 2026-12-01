@@ -24,6 +24,7 @@
     <div><label>已移架</label><strong>{{ stats.relocated }}</strong></div>
     <div><label>未见</label><strong>{{ stats.missing }}</strong></div>
     <div><label>盘点期间退役</label><strong>{{ stats.retired_since }}</strong></div>
+    <div><label>盘点期间换标</label><strong>{{ stats.relabeled_since }}</strong></div>
     <div><label>目录外</label><strong>{{ stats.extra }}</strong></div>
     <div><label>未盘</label><strong>{{ stats.pending }}</strong></div>
   </div>
@@ -67,7 +68,9 @@
           <code>{{ row.barcode }}</code>
           <span class="shelf">{{ row.shelf }}</span>
           <span class="pill {{ row.status }}">{{ row.status }}</span>
-          {% if row.check and row.check.current_shelf and row.check.current_shelf != row.shelf %}
+          {% if row.status == 'relabeled_since' and row.check and row.check.replaced_by %}
+            <span class="meta">换标为 <code>{{ row.check.replaced_by }}</code></span>
+          {% elif row.check and row.check.current_shelf and row.check.current_shelf != row.shelf %}
             <span class="meta">当前 {{ row.check.current_shelf }}</span>
           {% endif %}
         </li>

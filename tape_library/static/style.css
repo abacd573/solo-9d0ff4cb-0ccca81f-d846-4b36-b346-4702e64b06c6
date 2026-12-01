@@ -111,8 +111,15 @@ button:disabled { opacity: 0.5; cursor: progress; }
 .pill.retired, .pill.missing, .pill.retired_since, .pill.unexpected { background: var(--warn-soft); color: var(--warn); }
 .pill.sealed { background: var(--sealed-soft); color: var(--sealed); }
 .pill.relocated { background: #fbf0cf; color: #8a6100; }
+.pill.relabeled { background: #efe4f8; color: #6b3f95; }
+.pill.relabeled_since { background: #efe4f8; color: #6b3f95; }
+.row-relabeled_since { background: #f6effb; }
 .pill.protected { background: #efe4f8; color: #6b3f95; }
 .pill.pending { background: #ece7dc; color: var(--muted); }
+
+button.relabel-btn { background: #6b3f95; border-color: #6b3f95; color: #fff; }
+button.relabel-btn.secondary { background: #f3ecf9; color: #6b3f95; border-color: #b99cd6; }
+.notice.relabel-notice { background: #f3ecf9; border-color: #d4bcea; color: #5a357d; }
 
 .barcode { font: 700 1.4rem/1.2 ui-monospace, monospace; margin: 0.2rem 0 0.5rem; }
 .shelf { font-family: ui-monospace, monospace; background: var(--accent-soft); padding: 0.05rem 0.4rem; border-radius: 4px; }

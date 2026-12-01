@@ -16,6 +16,21 @@
       <p>把 <code>TAPE-0006</code> 移到 <code>E-02-01</code>；再对 <code>TAPE-0008</code> 登记退役。退役后再次尝试登记库位，会被拒绝。</p>
     </li>
     <li>
+      <h3>标签破损换标（旧号停用、新号接管）</h3>
+      <p>打开在架磁带（如 <code>TAPE-0002</code>），在“换标”区填一个从未登记过的新条码（如 <code>TAPE-9002</code>）提交：
+        目录只追加一行换标记录，新号沿用提交时的库位 <code>A-04-03</code> 接管，旧号随即停止接受登记。
+        再查旧号会显示“已换标停用”和当时换成的号码链接；对新号移架后，旧号的换标去向仍可查。</p>
+    </li>
+    <li>
+      <h3>换标写盘失败演示</h3>
+      <p>在换标区点“演示写盘失败”：返回错误（409），未写入任何记录，原目录、库位、序号都保持不变。</p>
+    </li>
+    <li>
+      <h3>换标与盘点互不串扰</h3>
+      <p>先开始盘点再换标：盘点页仍按开始时的旧条码、旧库位查带，扫到旧号记为“盘点期间换标”（relabeled_since）；
+        换标之后新开的盘点只把新号计为在架，停用的旧号不再出现。</p>
+    </li>
+    <li>
       <h3>开始盘点（不复制目录）</h3>
       <p>在“盘点”卡片点“开始盘点”。打开盘点页后，可以只按开始时的目录查带；此时手动移架、退役仍有效，但不会改变预期清单。</p>
     </li>
@@ -44,6 +59,10 @@
 curl -s -X POST http://localhost:5000/api/tapes/place \
   -H 'Content-Type: application/json' \
   -d '{"barcode":"TAPE-0006","shelf":"E-02-01"}'
+curl -s -X POST http://localhost:5000/api/tapes/relabel \
+  -H 'Content-Type: application/json' \
+  -d '{"old_barcode":"TAPE-0002","new_barcode":"TAPE-9002","note":"标签破损"}'
+curl -s http://localhost:5000/api/tapes/TAPE-0002   # 旧号显示 relabeled 与 replaced_by
 curl -s http://localhost:5000/api/segments</pre>
   <p class="hint">自动化测试直接覆盖同样的核心逻辑：<code>python -m pytest -q</code>。</p>
 </section>

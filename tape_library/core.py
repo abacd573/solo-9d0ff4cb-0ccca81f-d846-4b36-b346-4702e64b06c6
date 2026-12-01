@@ -2,9 +2,11 @@
 
 存储模型：
 - 目录由若干不可变 JSONL 磁盘段组成，最后一段是“写入段”（只追加，不重写）。
-- 位置登记、退役各追加一行；条码状态按 seq 解析，退役是终态。
+- 位置登记、退役、换标各追加一行；条码状态按 seq 解析，退役与换标停用都是终态。
+- 换标一行同时停用旧号（终态 relabeled）并让新号在提交时的库位接管在架身份。
 - 盘点开始只记录段引用 + seq 栅栏，不复制目录条目。
 - 归并两段时写出新段，原子替换清单后才回收旧段；盘点快照引用的旧段保留到盘点结束。
+- 换标记录在归并压缩时永不删除，旧号的换标去向在任何归并之后仍可查。
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from typing import Any, Iterable
 
 TYPE_LOCATION = "location"
 TYPE_RETIRE = "retire"
+TYPE_RELABEL = "relabel"
 
 STATE_VERSION = 1
 
@@ -31,6 +34,10 @@ class TapeError(Exception):
 
 class MergeWriteError(TapeError):
     """归并写盘 / 提交失败，原段保持不变。"""
+
+
+class RelabelWriteError(MergeWriteError):
+    """换标提交前写盘失败，原目录保持不变（与归并失败同为 409 类错误）。"""
 
 
 def _now() -> str:
@@ -290,8 +297,15 @@ class TapeLibrary:
 
     @staticmethod
     def _effective(entries: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """退役为终态；未退役取 seq 最大的位置记录。"""
+        """退役 / 换标停用为终态；未停用取 seq 最大的位置记录。
+
+        换标条目一行承担两个身份：
+        - 对旧号（entry.barcode）是终态 ``relabeled``，记录换标去向 ``replaced_by``；
+        - 对新号（entry.new_barcode）相当于一条在提交库位上的在架记录，
+          这样即使新号随后移架、归并压缩，新号仍能独立解析为在架。
+        """
         retires: dict[str, dict[str, Any]] = {}
+        relabels_out: dict[str, dict[str, Any]] = {}
         locations: dict[str, dict[str, Any]] = {}
         for entry in entries:
             barcode = entry.get("barcode")
@@ -302,14 +316,22 @@ class TapeLibrary:
             if etype == TYPE_RETIRE:
                 if barcode not in retires or seq > int(retires[barcode]["seq"]):
                     retires[barcode] = entry
+            elif etype == TYPE_RELABEL:
+                if barcode not in relabels_out or seq > int(relabels_out[barcode]["seq"]):
+                    relabels_out[barcode] = entry
+                new_barcode = entry.get("new_barcode")
+                if new_barcode and (new_barcode not in locations or seq > int(locations[new_barcode]["seq"])):
+                    locations[new_barcode] = entry
             elif etype == TYPE_LOCATION:
                 if barcode not in locations or seq > int(locations[barcode]["seq"]):
                     locations[barcode] = entry
         result: dict[str, dict[str, Any]] = {}
-        for barcode in set(retires) | set(locations):
+        all_barcodes = set(retires) | set(relabels_out) | set(locations)
+        for barcode in all_barcodes:
             loc = locations.get(barcode)
             retired = retires.get(barcode)
-            if retired is not None:
+            relabeled = relabels_out.get(barcode)
+            if retired is not None and (relabeled is None or int(retired["seq"]) >= int(relabeled["seq"])):
                 result[barcode] = {
                     "barcode": barcode,
                     "status": "retired",
@@ -317,6 +339,17 @@ class TapeLibrary:
                     "seq": int(retired["seq"]),
                     "ts": retired.get("ts"),
                     "event": retired,
+                    "last_location": loc,
+                }
+            elif relabeled is not None:
+                result[barcode] = {
+                    "barcode": barcode,
+                    "status": "relabeled",
+                    "shelf": None,
+                    "seq": int(relabeled["seq"]),
+                    "ts": relabeled.get("ts"),
+                    "event": relabeled,
+                    "replaced_by": relabeled.get("new_barcode"),
                     "last_location": loc,
                 }
             else:
@@ -342,6 +375,7 @@ class TapeLibrary:
                 "record_count": len(entries),
                 "placed_count": sum(1 for v in eff.values() if v["status"] == "placed"),
                 "retired_count": sum(1 for v in eff.values() if v["status"] == "retired"),
+                "relabeled_count": sum(1 for v in eff.values() if v["status"] == "relabeled"),
                 "barcode_count": len(eff),
                 "open_inventory_count": sum(1 for i in self._state["inventories"] if i["status"] == "open"),
                 "last_seq": int(self._state.get("last_seq", 0)),
@@ -388,9 +422,21 @@ class TapeLibrary:
             status = eff.get(barcode)
             if status is None:
                 return None
-            history = [e for e in entries if e.get("barcode") == barcode]
+            # 历史既包含本号作为主体的记录，也包含把本号作为新号接管的换标记录。
+            history = [
+                e
+                for e in entries
+                if e.get("barcode") == barcode or e.get("new_barcode") == barcode
+            ]
+            # 哪些旧号曾换标成本号（通常至多一条；归并后仍可追溯）。
+            replaced_from = [
+                e.get("barcode")
+                for e in entries
+                if e.get("type") == TYPE_RELABEL and e.get("new_barcode") == barcode
+            ]
             status = dict(status)
             status["history"] = history
+            status["replaced_from"] = replaced_from
             return status
 
     def place(self, barcode: str, shelf: str, operator: str = "") -> dict[str, Any]:
@@ -402,6 +448,10 @@ class TapeLibrary:
             current = eff.get(barcode)
             if current and current["status"] == "retired":
                 raise TapeError("该磁带已退役，退役为终态，不能重新登记库位。")
+            if current and current["status"] == "relabeled":
+                raise TapeError(
+                    f"该条码已换标停用，现用条码为 {current.get('replaced_by')}，旧号不再接受登记。"
+                )
             entry = self._append_locked(
                 {
                     "type": TYPE_LOCATION,
@@ -410,6 +460,62 @@ class TapeLibrary:
                     "operator": operator or "值班员",
                 }
             )
+            return entry
+
+    def relabel(
+        self,
+        old_barcode: str,
+        new_barcode: str,
+        operator: str = "",
+        note: str = "",
+        *,
+        simulate_failure: bool = False,
+    ) -> dict[str, Any]:
+        """为在架磁带换标：旧号停用、新号在提交时的库位接管，一次追加同时生效。
+
+        - 旧号必须是在架磁带（退役 / 已换标停用都不能再换标）；
+        - 新号必须是从未在目录中登记过的条码（位置、退役、换标的任一方出现过都不行）；
+        - 新号沿用提交时旧号所在的库位，值班员无需另填库位；
+        - 整次换标只追加一行 relabel 记录：写盘失败则原目录不变，不会留下半成品。
+        """
+        old_barcode = _clean_barcode(old_barcode)
+        new_barcode = _clean_barcode(new_barcode)
+        operator = _clean_optional(operator, 80)
+        note = _clean_optional(note, 240, required=False)
+        if old_barcode == new_barcode:
+            raise TapeError("新条码与旧条码相同，无需换标。")
+        with self.lock:
+            eff = self._effective(self._live_entries_locked())
+            current = eff.get(old_barcode)
+            if current is None:
+                raise TapeError("旧条码在目录中没有任何登记，不能换标。")
+            if current["status"] == "retired":
+                raise TapeError("该磁带已退役，退役为终态，不能换标。")
+            if current["status"] == "relabeled":
+                raise TapeError(
+                    f"旧条码已换标停用，现用条码为 {current.get('replaced_by')}，不能重复换标。"
+                )
+            shelf = current.get("shelf")
+            if not shelf:
+                raise TapeError("旧条码当前没有在架库位，无法沿用库位换标。")
+            if new_barcode in eff:
+                raise TapeError("新条码已经在目录中登记过，换标必须使用从未登记过的条码。")
+            if simulate_failure:
+                # 校验全部通过、尚未写盘时模拟失败：原目录应一字节不变。
+                raise RelabelWriteError("模拟换标写盘失败（演示）：未写入任何记录，原目录照旧。")
+            try:
+                entry = self._append_locked(
+                    {
+                        "type": TYPE_RELABEL,
+                        "barcode": old_barcode,
+                        "new_barcode": new_barcode,
+                        "shelf": shelf,
+                        "operator": operator or "值班员",
+                        "note": note,
+                    }
+                )
+            except OSError as exc:  # 真正的落盘异常：追加失败，原段保持可读
+                raise RelabelWriteError(f"换标写盘失败，原目录照旧：{exc}") from exc
             return entry
 
     def retire(self, barcode: str, operator: str = "", note: str = "") -> dict[str, Any]:
@@ -423,6 +529,10 @@ class TapeLibrary:
                 raise TapeError("该条码在目录中没有任何登记，不能退役。")
             if current["status"] == "retired":
                 raise TapeError("该磁带已经退役，无需重复登记。")
+            if current["status"] == "relabeled":
+                raise TapeError(
+                    f"该条码已换标停用，现用条码为 {current.get('replaced_by')}，旧号不能退役。"
+                )
             entry = self._append_locked(
                 {
                     "type": TYPE_RETIRE,
@@ -447,13 +557,22 @@ class TapeLibrary:
             **{k: v for k, v in payload.items() if k not in ("type", "barcode")},
         }
         path = self._segment_path(active)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        self._state["last_seq"] = seq
-        active["entry_count"] = int(active.get("entry_count", 0)) + 1
-        self._save_state()
+        prev_count = int(active.get("entry_count", 0))
+        prev_seq = int(self._state.get("last_seq", 0))
+        try:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            # 段行已落盘即为事实来源；先暂存内存改动，清单提交失败时回滚内存，
+            # 重启后 _recover 会按段行重算计数与 last_seq，不会出现“只有半条”的状态。
+            self._state["last_seq"] = seq
+            active["entry_count"] = prev_count + 1
+            self._save_state()
+        except Exception:
+            self._state["last_seq"] = prev_seq
+            active["entry_count"] = prev_count
+            raise
         return entry
 
     # ------------------------------------------------------------------ 段封存 / 归并
@@ -482,11 +601,15 @@ class TapeLibrary:
 
         判断一律以整个目录的 seq 为准（不只局限所选两段）：
         - 退役是终态：该条码的所有库位记录都被退役覆盖，只保留最新一条退役记录；
-        - 未退役条码：库位记录被更新的库位记录覆盖时删除旧记录；
+        - 换标停用是终态：旧号的库位记录被换标覆盖；换标记录本身永不删除，
+          以保证旧号“换成了哪个新号”的去向在任意归并之后仍可查；
+        - 未停用条码：库位记录被更新的库位记录覆盖时删除旧记录；
         - 旧退役记录被更新退役记录覆盖时删除。
         """
         latest_retire: dict[str, int] = {}
         latest_location: dict[str, int] = {}
+        relabeled_barcodes: set[str] = set()
+        latest_relabel: dict[str, int] = {}
         for entry in all_live:
             barcode = entry.get("barcode")
             if not barcode:
@@ -494,6 +617,9 @@ class TapeLibrary:
             seq = int(entry.get("seq", 0))
             if entry.get("type") == TYPE_RETIRE:
                 latest_retire[barcode] = max(latest_retire.get(barcode, -1), seq)
+            elif entry.get("type") == TYPE_RELABEL:
+                relabeled_barcodes.add(barcode)
+                latest_relabel[barcode] = max(latest_relabel.get(barcode, -1), seq)
             elif entry.get("type") == TYPE_LOCATION:
                 latest_location[barcode] = max(latest_location.get(barcode, -1), seq)
         kept: list[dict[str, Any]] = []
@@ -501,9 +627,19 @@ class TapeLibrary:
             barcode = entry.get("barcode")
             seq = int(entry.get("seq", 0))
             etype = entry.get("type")
+            if etype == TYPE_RELABEL:
+                # 换标记录是旧号去向的唯一凭证，只在出现重复（同号更晚又换标）时丢旧的。
+                if seq == latest_relabel.get(barcode, -1):
+                    kept.append(entry)
+                continue
             if barcode in latest_retire:
                 # 退役终态：旧库位不得留在目录里，否则可能被误读为“重新出现”。
                 if etype == TYPE_RETIRE and seq == latest_retire[barcode]:
+                    kept.append(entry)
+            elif barcode in relabeled_barcodes:
+                # 换标停用终态：旧号的库位记录已被换标接管，只保留换标前最后一条，
+                # 其余旧库位删除（换标记录本身在上面的分支已保留）。
+                if etype == TYPE_LOCATION and seq == latest_location.get(barcode, -1):
                     kept.append(entry)
             elif etype == TYPE_LOCATION and seq == latest_location.get(barcode, -1):
                 kept.append(entry)
@@ -787,6 +923,9 @@ class TapeLibrary:
                     result = "unexpected"
                 elif current is None or current["status"] == "retired":
                     result = "retired_since"
+                elif current["status"] == "relabeled":
+                    # 盘点期间标签破损换标：旧号停用、新号接管，不算移架也不算未见
+                    result = "relabeled_since"
                 elif current_shelf == expected[barcode]:
                     result = "found"
                 else:
@@ -803,6 +942,7 @@ class TapeLibrary:
                 "expected_shelf": expected.get(barcode),
                 "current_shelf": current_shelf,
                 "current_status": current_status,
+                "replaced_by": current.get("replaced_by") if current else None,
                 "retired_at_start": barcode in retired_at_start,
                 "result": result,
                 "operator": operator or "值班员",
@@ -851,7 +991,14 @@ class TapeLibrary:
                     extras[barcode] = check
 
             rows = []
-            counts = {"pending": 0, "found": 0, "relocated": 0, "missing": 0, "retired_since": 0}
+            counts = {
+                "pending": 0,
+                "found": 0,
+                "relocated": 0,
+                "missing": 0,
+                "retired_since": 0,
+                "relabeled_since": 0,
+            }
             for barcode, shelf in sorted(expected.items(), key=lambda kv: (kv[1], kv[0])):
                 check = latest_by_expected.get(barcode)
                 if check is None:
